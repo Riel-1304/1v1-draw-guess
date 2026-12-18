@@ -136,6 +136,15 @@
   // ONLINE 1v1 DUEL (PeerJS WebRTC — zero backend on Vercel)
   // =========================================================
   const PEER_PREFIX = "drawduel-1v1-vercel-";
+  const PEER_CONFIG = {
+    config: {
+      iceServers: [
+        { urls: "stun:stun.l.google.com:19302" },
+        { urls: "stun:stun1.l.google.com:19302" },
+        { urls: "stun:global.stun.twilio.com:3478" }
+      ]
+    }
+  };
   const onlineState = {
     peer: null,
     conn: null,
@@ -152,6 +161,8 @@
     oppWord: "",
     usedWords: new Set(),
     roundActive: false,
+    matchStarted: false,
+    connectTimerId: null,
     brushColor: COLORS[0],
     brushSize: 4,
     eraser: false,
@@ -208,9 +219,18 @@
     }
   }
 
+  function stopConnectTimer() {
+    if (onlineState.connectTimerId) {
+      clearTimeout(onlineState.connectTimerId);
+      onlineState.connectTimerId = null;
+    }
+  }
+
   function cleanupOnline() {
     stopOnlineTimer();
+    stopConnectTimer();
     onlineState.roundActive = false;
+    onlineState.matchStarted = false;
     if (onlineState.conn) {
       try { onlineState.conn.close(); } catch (_) {}
       onlineState.conn = null;
@@ -358,13 +378,8 @@
     if (data.type === "hello") {
       onlineState.oppName = (data.name || "Opponent").slice(0, 16);
       updateOnlineHUD();
-      if (onlineState.isHost) {
-        onlineState.conn.send({ type: "welcome", name: onlineState.myName });
-        onlineState.myScore = 0;
-        onlineState.oppScore = 0;
-        onlineState.round = 0;
-        onlineState.usedWords.clear();
-        hostStartNextRound();
+      if (onlineState.isHost && !onlineState.matchStarted) {
+        startHostMatch();
       }
     } else if (data.type === "welcome") {
       onlineState.oppName = (data.name || "Opponent").slice(0, 16);
@@ -392,12 +407,49 @@
     }
   }
 
+  function startHostMatch() {
+    if (!onlineState.isHost || onlineState.matchStarted) return;
+    if (!onlineState.conn || !onlineState.conn.open) return;
+    onlineState.matchStarted = true;
+    stopConnectTimer();
+    onlineState.conn.send({ type: "welcome", name: onlineState.myName });
+    onlineState.myScore = 0;
+    onlineState.oppScore = 0;
+    onlineState.round = 0;
+    onlineState.usedWords.clear();
+    hostStartNextRound();
+  }
+
   function setupConnection(conn) {
     onlineState.conn = conn;
     conn.on("data", handleOnlineMessage);
+    conn.on("open", () => {
+      stopConnectTimer();
+      if (onlineState.isHost) {
+        $("waitingStatus").textContent = "Connected! Launching round 1…";
+        conn.send({ type: "welcome", name: onlineState.myName });
+        // Start even if guest's hello packet is delayed
+        setTimeout(() => {
+          if (onlineState.isHost && !onlineState.matchStarted && onlineState.conn === conn && conn.open) {
+            startHostMatch();
+          }
+        }, 600);
+      } else {
+        $("lobbyStatus").textContent = "Connected! Waiting for host to start…";
+        conn.send({ type: "hello", name: onlineState.myName });
+      }
+    });
+    conn.on("error", (err) => {
+      stopConnectTimer();
+      const msg = `Connection error: ${err?.type || err?.message || "unknown"}`;
+      if (onlineState.isHost) $("waitingStatus").textContent = msg;
+      else $("lobbyStatus").textContent = msg;
+    });
     conn.on("close", () => {
       stopOnlineTimer();
+      stopConnectTimer();
       onlineState.roundActive = false;
+      onlineState.matchStarted = false;
       showModal("Disconnected", "Your opponent left the room.", "Game ended.", "Back to Menu", () => {
         cleanupOnline();
         showScreen(lobbyScreen);
@@ -416,7 +468,7 @@
     onlineState.roomCode = generateCode();
     $("lobbyStatus").textContent = "Creating room…";
 
-    const peer = new Peer(PEER_PREFIX + onlineState.roomCode);
+    const peer = new Peer(PEER_PREFIX + onlineState.roomCode, PEER_CONFIG);
     onlineState.peer = peer;
 
     peer.on("open", () => {
@@ -427,8 +479,14 @@
     });
 
     peer.on("connection", (conn) => {
-      $("waitingStatus").textContent = "Opponent connected! Starting…";
+      $("waitingStatus").textContent = "Opponent found! Establishing direct link…";
       setupConnection(conn);
+      stopConnectTimer();
+      onlineState.connectTimerId = setTimeout(() => {
+        if (!onlineState.matchStarted) {
+          $("waitingStatus").textContent = "Direct connection timed out (firewall/NAT may be blocking WebRTC). Try same Wi-Fi, disable VPN, or use Local Pass & Play.";
+        }
+      }, 10000);
     });
 
     peer.on("error", (err) => {
@@ -453,16 +511,18 @@
     onlineState.roomCode = code;
     $("lobbyStatus").textContent = `Joining ${code}…`;
 
-    const peer = new Peer();
+    const peer = new Peer(PEER_CONFIG);
     onlineState.peer = peer;
 
     peer.on("open", () => {
-      const conn = peer.connect(PEER_PREFIX + code, { reliable: true });
+      const conn = peer.connect(PEER_PREFIX + code, { reliable: true, serialization: "json" });
       setupConnection(conn);
-      conn.on("open", () => {
-        $("lobbyStatus").textContent = "";
-        conn.send({ type: "hello", name: onlineState.myName });
-      });
+      stopConnectTimer();
+      onlineState.connectTimerId = setTimeout(() => {
+        if (!conn.open) {
+          $("lobbyStatus").textContent = "Direct connection timed out. Both players may be on restricted networks—try same Wi-Fi or turn off VPN.";
+        }
+      }, 10000);
     });
 
     peer.on("error", (err) => {
