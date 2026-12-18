@@ -2,10 +2,10 @@
   "use strict";
 
   const COLORS = ["#111827", "#ef4444", "#f97316", "#eab308", "#10b981", "#3b82f6", "#8b5cf6", "#ec4899"];
-  const ONLINE_ROUND_SECONDS = 60;
-  const LOCAL_DRAW_SECONDS = 45;
-  const LOCAL_GUESS_SECONDS = 30;
-  const ONLINE_MAX_ROUNDS = 5;
+  const ONLINE_ROUND_SECONDS = 90; // 1 minute 30 seconds
+  const LOCAL_DRAW_SECONDS = 90;   // 1 minute 30 seconds
+  const LOCAL_GUESS_SECONDS = 45;
+  const ONLINE_MAX_ROUNDS = 6;     // 3 drawing turns each
 
   const $ = (id) => document.getElementById(id);
 
@@ -21,6 +21,17 @@
     [lobbyScreen, waitingScreen, onlineGameScreen, localGameScreen].forEach((s) => s.classList.add("hidden"));
     screenEl.classList.remove("hidden");
     homeBtn.classList.toggle("hidden", screenEl === lobbyScreen);
+  }
+
+  function formatTime(seconds) {
+    const s = Math.max(0, seconds);
+    const m = Math.floor(s / 60);
+    const r = s % 60;
+    return `${m}:${String(r).padStart(2, "0")}`;
+  }
+
+  function makeBlanks(word) {
+    return (word || "").split("").map((c) => (c === " " ? "   " : "_")).join(" ");
   }
 
   function randomWord(exclude = new Set()) {
@@ -122,6 +133,7 @@
     $("modalBody").textContent = body;
     $("modalWords").innerHTML = wordsHtml;
     $("modalActionBtn").textContent = buttonText;
+    $("modalActionBtn").disabled = false;
     modalHandler = onAction;
     resultModal.classList.remove("hidden");
   }
@@ -133,7 +145,7 @@
   });
 
   // =========================================================
-  // ONLINE 1v1 DUEL (PeerJS WebRTC — zero backend on Vercel)
+  // ONLINE 1v1 DUEL (Turn-based, PeerJS WebRTC)
   // =========================================================
   const PEER_PREFIX = "drawduel-1v1-vercel-";
   const PEER_CONFIG = {
@@ -145,6 +157,7 @@
       ]
     }
   };
+
   const onlineState = {
     peer: null,
     conn: null,
@@ -155,10 +168,11 @@
     myScore: 0,
     oppScore: 0,
     round: 0,
+    drawerRole: "host", // "host" | "guest"
+    currentWord: "",    // Known by host (authoritative) and by whoever is drawing
+    wordBlanks: "",
     timeLeft: ONLINE_ROUND_SECONDS,
     timerId: null,
-    myWord: "",
-    oppWord: "",
     usedWords: new Set(),
     roundActive: false,
     matchStarted: false,
@@ -192,6 +206,11 @@
     $("onlineEraserBtn").classList.toggle("active", onlineState.eraser);
   });
 
+  function isMyTurnToDraw() {
+    return (onlineState.isHost && onlineState.drawerRole === "host") ||
+           (!onlineState.isHost && onlineState.drawerRole === "guest");
+  }
+
   bindDrawingCanvas(
     myCanvas,
     () => ({
@@ -199,13 +218,14 @@
       size: onlineState.eraser ? onlineState.brushSize * 2.2 : onlineState.brushSize,
     }),
     (seg) => {
-      if (onlineState.conn && onlineState.conn.open && onlineState.roundActive) {
+      if (onlineState.conn && onlineState.conn.open && onlineState.roundActive && isMyTurnToDraw()) {
         onlineState.conn.send({ type: "stroke", seg });
       }
     }
   );
 
   $("clearMyCanvasBtn").addEventListener("click", () => {
+    if (!isMyTurnToDraw()) return;
     fillWhite(myCanvas);
     if (onlineState.conn && onlineState.conn.open) {
       onlineState.conn.send({ type: "clear" });
@@ -248,24 +268,38 @@
     $("oppScoreLabel").textContent = String(onlineState.oppScore);
     $("onlineRoundNum").textContent = String(onlineState.round);
     $("onlineMaxRounds").textContent = String(ONLINE_MAX_ROUNDS);
-    $("onlineTimer").textContent = String(onlineState.timeLeft);
-    $("onlineTimer").classList.toggle("urgent", onlineState.timeLeft <= 10);
+    $("onlineTimer").textContent = formatTime(onlineState.timeLeft);
+    $("onlineTimer").classList.toggle("urgent", onlineState.timeLeft <= 15);
   }
 
-  function startOnlineRound(roundNum, myWord, oppWord) {
+  function startOnlineRound(roundNum, drawerRole, secretWord, wordBlanks) {
     onlineState.round = roundNum;
-    onlineState.myWord = myWord;
-    onlineState.oppWord = oppWord;
+    onlineState.drawerRole = drawerRole;
+    onlineState.currentWord = secretWord || "";
+    onlineState.wordBlanks = wordBlanks || "";
     onlineState.timeLeft = ONLINE_ROUND_SECONDS;
     onlineState.roundActive = true;
 
     fillWhite(myCanvas);
     fillWhite(oppCanvas);
-    $("onlineSecretWord").textContent = myWord;
     $("onlineGuessInput").value = "";
     $("onlineGuessFeedback").textContent = "";
     $("onlineGuessFeedback").className = "feedback-text";
-    $("oppGuessHint").textContent = `${oppWord.length} letters`;
+    $("drawerGuessFeed").textContent = "";
+
+    const amDrawer = isMyTurnToDraw();
+    if (amDrawer) {
+      $("onlineDrawPanel").classList.remove("hidden");
+      $("onlineGuessPanel").classList.add("hidden");
+      $("onlineRoleBanner").innerHTML = `Your turn to draw: <strong id="onlineSecretWord">${secretWord}</strong>`;
+    } else {
+      $("onlineDrawPanel").classList.add("hidden");
+      $("onlineGuessPanel").classList.remove("hidden");
+      $("onlineRoleBanner").innerHTML = `${onlineState.oppName} is drawing — <strong>Guess it!</strong>`;
+      $("oppDrawingTitle").textContent = `${onlineState.oppName}'s Drawing`;
+      $("oppGuessHint").textContent = wordBlanks;
+    }
+
     updateOnlineHUD();
     showScreen(onlineGameScreen);
 
@@ -276,14 +310,15 @@
       if (onlineState.timeLeft <= 0) {
         stopOnlineTimer();
         if (onlineState.isHost && onlineState.roundActive) {
-          finishOnlineRound({ winner: "none", bonus: 0, hostWord: onlineState.myWord, guestWord: onlineState.oppWord });
-          onlineState.conn.send({
-            type: "round_end",
+          const payload = {
             winner: "none",
-            bonus: 0,
-            hostWord: onlineState.myWord,
-            guestWord: onlineState.oppWord,
-          });
+            guesserBonus: 0,
+            drawerBonus: 0,
+            drawerRole: onlineState.drawerRole,
+            word: onlineState.currentWord,
+          };
+          finishOnlineRound(payload);
+          onlineState.conn.send({ type: "round_end", ...payload });
         }
       }
     }, 1000);
@@ -291,16 +326,19 @@
 
   function hostStartNextRound() {
     const nextRound = onlineState.round + 1;
-    const hostWord = randomWord(onlineState.usedWords);
-    onlineState.usedWords.add(hostWord);
-    const guestWord = randomWord(onlineState.usedWords);
-    onlineState.usedWords.add(guestWord);
-    startOnlineRound(nextRound, hostWord, guestWord);
+    // Odd turns: host draws; Even turns: guest draws
+    const drawerRole = nextRound % 2 === 1 ? "host" : "guest";
+    const word = randomWord(onlineState.usedWords);
+    onlineState.usedWords.add(word);
+    const blanks = makeBlanks(word);
+
+    startOnlineRound(nextRound, drawerRole, word, blanks);
     onlineState.conn.send({
       type: "round_start",
       round: nextRound,
-      yourWord: guestWord,
-      oppWord: hostWord,
+      drawerRole,
+      word: drawerRole === "guest" ? word : "",
+      blanks,
     });
   }
 
@@ -308,35 +346,30 @@
     stopOnlineTimer();
     onlineState.roundActive = false;
 
+    const iAmDrawer = (onlineState.isHost && payload.drawerRole === "host") ||
+                      (!onlineState.isHost && payload.drawerRole === "guest");
     let title = "Time's Up!";
-    let body = "Nobody guessed in time this round.";
-    if (payload.winner === "host") {
-      if (onlineState.isHost) {
-        onlineState.myScore += payload.bonus;
-        title = "You Won the Round!";
-        body = `Nice guess! +${payload.bonus} pts`;
+    let body = "Nobody guessed in time this turn.";
+
+    if (payload.winner !== "none") {
+      const iWonGuess = (onlineState.isHost && payload.winner === "host") ||
+                        (!onlineState.isHost && payload.winner === "guest");
+      if (iWonGuess) {
+        onlineState.myScore += payload.guesserBonus;
+        onlineState.oppScore += payload.drawerBonus;
+        title = "You Guessed It!";
+        body = `+${payload.guesserBonus} pts for guessing (+${payload.drawerBonus} pts to ${onlineState.oppName})`;
       } else {
-        onlineState.oppScore += payload.bonus;
-        title = `${onlineState.oppName} Guessed First!`;
-        body = `They earned +${payload.bonus} pts`;
-      }
-    } else if (payload.winner === "guest") {
-      if (!onlineState.isHost) {
-        onlineState.myScore += payload.bonus;
-        title = "You Won the Round!";
-        body = `Nice guess! +${payload.bonus} pts`;
-      } else {
-        onlineState.oppScore += payload.bonus;
-        title = `${onlineState.oppName} Guessed First!`;
-        body = `They earned +${payload.bonus} pts`;
+        onlineState.oppScore += payload.guesserBonus;
+        onlineState.myScore += payload.drawerBonus;
+        title = `${onlineState.oppName} Guessed It!`;
+        body = `+${payload.drawerBonus} pts for drawing (+${payload.guesserBonus} pts to ${onlineState.oppName})`;
       }
     }
 
     updateOnlineHUD();
 
-    const myW = onlineState.isHost ? payload.hostWord : payload.guestWord;
-    const oppW = onlineState.isHost ? payload.guestWord : payload.hostWord;
-    const wordsHtml = `Your word: <strong>${myW}</strong><br/>Opponent's word: <strong>${oppW}</strong>`;
+    const wordsHtml = `Secret word: <strong>${payload.word}</strong><br/>Score: ${onlineState.myName} ${onlineState.myScore} – ${onlineState.oppName} ${onlineState.oppScore}`;
 
     if (onlineState.round >= ONLINE_MAX_ROUNDS) {
       let matchResult = "It's a Tie!";
@@ -354,11 +387,12 @@
         }
       );
     } else {
+      const nextDrawerName = iAmDrawer ? onlineState.oppName : "You";
       showModal(
         title,
-        body,
+        `${body} Next up to draw: ${nextDrawerName}.`,
         wordsHtml,
-        onlineState.isHost ? "Next Round" : "Waiting for Host...",
+        onlineState.isHost ? "Next Turn" : "Waiting for Host...",
         () => {
           if (onlineState.isHost && onlineState.conn && onlineState.conn.open) {
             hostStartNextRound();
@@ -367,8 +401,6 @@
       );
       if (!onlineState.isHost) {
         $("modalActionBtn").disabled = true;
-      } else {
-        $("modalActionBtn").disabled = false;
       }
     }
   }
@@ -390,17 +422,35 @@
     } else if (data.type === "round_start") {
       $("modalActionBtn").disabled = false;
       resultModal.classList.add("hidden");
-      startOnlineRound(data.round, data.yourWord, data.oppWord);
+      startOnlineRound(data.round, data.drawerRole, data.word, data.blanks);
     } else if (data.type === "stroke") {
       drawStrokeSegment(oppCanvas, data.seg);
     } else if (data.type === "clear") {
       fillWhite(oppCanvas);
-    } else if (data.type === "guess" && onlineState.isHost && onlineState.roundActive) {
-      if (normalizeGuess(data.text) === normalizeGuess(onlineState.myWord)) {
-        const bonus = Math.max(10, 10 + onlineState.timeLeft);
-        const payload = { winner: "guest", bonus, hostWord: onlineState.myWord, guestWord: onlineState.oppWord };
+    } else if (data.type === "guess" && onlineState.isHost && onlineState.roundActive && onlineState.drawerRole === "host") {
+      const guessText = String(data.text || "").slice(0, 32);
+      if (normalizeGuess(guessText) === normalizeGuess(onlineState.currentWord)) {
+        const guesserBonus = Math.max(10, 10 + onlineState.timeLeft);
+        const drawerBonus = 15;
+        const payload = {
+          winner: "guest",
+          guesserBonus,
+          drawerBonus,
+          drawerRole: "host",
+          word: onlineState.currentWord,
+        };
         finishOnlineRound(payload);
         onlineState.conn.send({ type: "round_end", ...payload });
+      } else {
+        $("drawerGuessFeed").textContent = `${onlineState.oppName} guessed: "${guessText}"`;
+        onlineState.conn.send({ type: "guess_wrong", text: guessText });
+      }
+    } else if (data.type === "guess_wrong") {
+      if (isMyTurnToDraw()) {
+        $("drawerGuessFeed").textContent = `${onlineState.oppName} guessed: "${data.text}"`;
+      } else {
+        $("onlineGuessFeedback").textContent = `"${data.text}" — nope, try again!`;
+        $("onlineGuessFeedback").className = "feedback-text wrong";
       }
     } else if (data.type === "round_end") {
       finishOnlineRound(data);
@@ -426,9 +476,8 @@
     conn.on("open", () => {
       stopConnectTimer();
       if (onlineState.isHost) {
-        $("waitingStatus").textContent = "Connected! Launching round 1…";
+        $("waitingStatus").textContent = "Connected! Launching turn 1…";
         conn.send({ type: "welcome", name: onlineState.myName });
-        // Start even if guest's hello packet is delayed
         setTimeout(() => {
           if (onlineState.isHost && !onlineState.matchStarted && onlineState.conn === conn && conn.open) {
             startHostMatch();
@@ -548,28 +597,33 @@
 
   $("onlineGuessForm").addEventListener("submit", (e) => {
     e.preventDefault();
-    if (!onlineState.roundActive) return;
-    const val = $("onlineGuessInput").value;
-    if (!val.trim()) return;
+    if (!onlineState.roundActive || isMyTurnToDraw()) return;
+    const val = $("onlineGuessInput").value.trim();
+    if (!val) return;
     $("onlineGuessInput").value = "";
 
-    const isMatch = normalizeGuess(val) === normalizeGuess(onlineState.oppWord);
     if (onlineState.isHost) {
-      if (isMatch) {
-        const bonus = Math.max(10, 10 + onlineState.timeLeft);
-        const payload = { winner: "host", bonus, hostWord: onlineState.myWord, guestWord: onlineState.oppWord };
+      // Host is guessing the guest's drawing; host holds currentWord
+      if (normalizeGuess(val) === normalizeGuess(onlineState.currentWord)) {
+        const guesserBonus = Math.max(10, 10 + onlineState.timeLeft);
+        const drawerBonus = 15;
+        const payload = {
+          winner: "host",
+          guesserBonus,
+          drawerBonus,
+          drawerRole: "guest",
+          word: onlineState.currentWord,
+        };
         finishOnlineRound(payload);
         onlineState.conn.send({ type: "round_end", ...payload });
       } else {
         $("onlineGuessFeedback").textContent = `"${val}" — nope, try again!`;
         $("onlineGuessFeedback").className = "feedback-text wrong";
+        onlineState.conn.send({ type: "guess_wrong", text: val });
       }
     } else {
+      // Guest is guessing the host's drawing; send to host to verify
       onlineState.conn.send({ type: "guess", text: val });
-      if (!isMatch) {
-        $("onlineGuessFeedback").textContent = `"${val}" — nope, try again!`;
-        $("onlineGuessFeedback").className = "feedback-text wrong";
-      }
     }
   });
 
@@ -580,7 +634,7 @@
   }
 
   // =========================================================
-  // LOCAL PASS & PLAY (1 Device)
+  // LOCAL PASS & PLAY (1 Device, 1:30 per draw turn)
   // =========================================================
   const localCanvas = $("localCanvas");
   const localPreviewCanvas = $("localPreviewCanvas");
@@ -637,8 +691,8 @@
   function updateLocalHUD() {
     $("p1ScoreLabel").textContent = String(localState.scores[0]);
     $("p2ScoreLabel").textContent = String(localState.scores[1]);
-    $("localTimer").textContent = String(localState.timeLeft);
-    $("localTimer").classList.toggle("urgent", localState.timeLeft <= 8);
+    $("localTimer").textContent = formatTime(localState.timeLeft);
+    $("localTimer").classList.toggle("urgent", localState.timeLeft <= 15);
   }
 
   function showLocalHandoff() {
@@ -687,7 +741,7 @@
     pCtx.drawImage(localCanvas, 0, 0);
 
     $("localGuesserTitle").textContent = `Player ${guesser + 1}: Guess the Drawing!`;
-    $("localWordLength").textContent = localState.word.split("").map((c) => (c === " " ? "  " : "_")).join(" ");
+    $("localWordLength").textContent = makeBlanks(localState.word);
     $("localGuessInput").value = "";
     $("localGuessFeedback").textContent = "";
     $("localGuessFeedback").className = "feedback-text";
@@ -711,7 +765,7 @@
     if (guessedCorrectly) {
       bonus = Math.max(10, 10 + localState.timeLeft);
       localState.scores[guesser] += bonus;
-      localState.scores[1 - guesser] += 5;
+      localState.scores[1 - guesser] += 15;
     }
     updateLocalHUD();
 
@@ -719,7 +773,7 @@
     const isOver = localState.turnIndex >= localState.totalTurns;
     const title = guessedCorrectly ? `Player ${guesser + 1} Got It!` : "Round Over";
     const body = guessedCorrectly
-      ? `Player ${guesser + 1} earned +${bonus} pts (and the artist +5 pts)!`
+      ? `Player ${guesser + 1} earned +${bonus} pts (and the artist +15 pts)!`
       : "No points awarded this turn.";
     const wordsHtml = `Secret word: <strong>${localState.word}</strong><br/>Score: P1 ${localState.scores[0]} – P2 ${localState.scores[1]}`;
 
@@ -750,8 +804,8 @@
   $("localGuessForm").addEventListener("submit", (e) => {
     e.preventDefault();
     if (localState.phase !== "guess") return;
-    const val = $("localGuessInput").value;
-    if (!val.trim()) return;
+    const val = $("localGuessInput").value.trim();
+    if (!val) return;
     $("localGuessInput").value = "";
 
     if (normalizeGuess(val) === normalizeGuess(localState.word)) {
