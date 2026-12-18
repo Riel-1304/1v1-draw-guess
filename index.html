@@ -1,0 +1,223 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>Draw Duel 1v1</title>
+  <link rel="stylesheet" href="styles.css" />
+  <!-- PeerJS for zero-backend online 1v1 multiplayer on Vercel -->
+  <script src="https://unpkg.com/peerjs@1.5.4/dist/peerjs.min.js" defer></script>
+  <script src="words.js" defer></script>
+  <script src="app.js" defer></script>
+</head>
+<body>
+  <div class="app">
+    <header class="topbar">
+      <div class="brand">
+        <span class="brand-badge">✏️</span>
+        <div>
+          <h1>Draw Duel 1v1</h1>
+          <p class="subtitle">Draw fast. Guess faster.</p>
+        </div>
+      </div>
+      <div class="topbar-actions">
+        <button id="homeBtn" class="btn btn-ghost hidden" type="button">Menu</button>
+      </div>
+    </header>
+
+    <!-- LOBBY / HOME -->
+    <main id="lobbyScreen" class="screen">
+      <div class="hero-card">
+        <h2>Pick your mode</h2>
+        <p class="muted">Play online 1v1 with a room code (no server needed) or pass-and-play on one device.</p>
+
+        <div class="mode-grid">
+          <div class="mode-card">
+            <h3>🌐 Online 1v1 Duel</h3>
+            <p class="muted small">Both players get a secret word, draw live at the same time, and race to guess the other's drawing.</p>
+            <div class="field-row">
+              <label for="playerNameInput">Your name</label>
+              <input id="playerNameInput" type="text" maxlength="16" placeholder="Player" />
+            </div>
+            <div class="btn-row">
+              <button id="createRoomBtn" class="btn btn-primary" type="button">Create Room</button>
+            </div>
+            <div class="divider"><span>or join</span></div>
+            <div class="join-row">
+              <input id="roomCodeInput" type="text" maxlength="6" placeholder="CODE" autocomplete="off" />
+              <button id="joinRoomBtn" class="btn btn-secondary" type="button">Join</button>
+            </div>
+            <p id="lobbyStatus" class="status-text" role="status"></p>
+          </div>
+
+          <div class="mode-card">
+            <h3>📱 Local Pass &amp; Play</h3>
+            <p class="muted small">One phone, tablet, or laptop. Take turns drawing a secret word and handing the device over to guess.</p>
+            <div class="field-row">
+              <label for="localRoundsSelect">Rounds per player</label>
+              <select id="localRoundsSelect">
+                <option value="2">2 rounds each (4 total)</option>
+                <option value="3" selected>3 rounds each (6 total)</option>
+                <option value="5">5 rounds each (10 total)</option>
+              </select>
+            </div>
+            <div class="btn-row">
+              <button id="startLocalBtn" class="btn btn-accent" type="button">Start Pass &amp; Play</button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </main>
+
+    <!-- ONLINE WAITING ROOM -->
+    <section id="waitingScreen" class="screen hidden">
+      <div class="card center-card">
+        <h2>Waiting for Opponent...</h2>
+        <p class="muted">Share this room code or link with your friend:</p>
+        <div class="room-code-box">
+          <span id="displayRoomCode">----</span>
+          <button id="copyCodeBtn" class="btn btn-secondary btn-sm" type="button">Copy Link</button>
+        </div>
+        <p id="waitingStatus" class="status-text">Waiting for player 2 to join…</p>
+        <button id="cancelWaitBtn" class="btn btn-ghost" type="button">Cancel</button>
+      </div>
+    </section>
+
+    <!-- ONLINE 1v1 GAME SCREEN -->
+    <section id="onlineGameScreen" class="screen hidden">
+      <div class="hud">
+        <div class="score-pill">
+          <span id="meNameLabel">You</span>
+          <strong id="meScoreLabel">0</strong>
+        </div>
+        <div class="timer-pill" id="onlineTimer">60</div>
+        <div class="score-pill opponent">
+          <span id="oppNameLabel">Opponent</span>
+          <strong id="oppScoreLabel">0</strong>
+        </div>
+      </div>
+
+      <div class="duel-meta">
+        <span class="round-chip">Round <strong id="onlineRoundNum">1</strong> / <strong id="onlineMaxRounds">5</strong></span>
+        <div class="secret-banner">
+          Your secret word: <strong id="onlineSecretWord">---</strong>
+        </div>
+      </div>
+
+      <div class="canvases-grid">
+        <!-- MY CANVAS -->
+        <div class="canvas-panel">
+          <div class="panel-header">
+            <span>Your Canvas</span>
+            <button id="clearMyCanvasBtn" class="btn btn-ghost btn-xs" type="button">Clear</button>
+          </div>
+          <div class="canvas-wrap">
+            <canvas id="myCanvas" width="520" height="380"></canvas>
+          </div>
+          <div class="toolbar">
+            <div class="color-swatches" id="onlineColors"></div>
+            <div class="brush-sizes">
+              <button class="size-btn active" data-size="4" type="button" title="Small"><span style="width:6px;height:6px"></span></button>
+              <button class="size-btn" data-size="9" type="button" title="Medium"><span style="width:11px;height:11px"></span></button>
+              <button class="size-btn" data-size="18" type="button" title="Large"><span style="width:16px;height:16px"></span></button>
+            </div>
+            <button id="onlineEraserBtn" class="btn btn-ghost btn-xs" type="button">Eraser</button>
+          </div>
+        </div>
+
+        <!-- OPPONENT CANVAS -->
+        <div class="canvas-panel">
+          <div class="panel-header">
+            <span>Opponent's Drawing</span>
+            <span id="oppGuessHint" class="hint-chip">Guess it!</span>
+          </div>
+          <div class="canvas-wrap readonly">
+            <canvas id="oppCanvas" width="520" height="380"></canvas>
+          </div>
+          <form id="onlineGuessForm" class="guess-bar" autocomplete="off">
+            <input id="onlineGuessInput" type="text" placeholder="Type your guess..." maxlength="32" />
+            <button class="btn btn-primary" type="submit">Guess</button>
+          </form>
+          <p id="onlineGuessFeedback" class="feedback-text"></p>
+        </div>
+      </div>
+    </section>
+
+    <!-- LOCAL PASS & PLAY SCREEN -->
+    <section id="localGameScreen" class="screen hidden">
+      <div class="hud">
+        <div class="score-pill">
+          <span>Player 1</span>
+          <strong id="p1ScoreLabel">0</strong>
+        </div>
+        <div class="timer-pill" id="localTimer">45</div>
+        <div class="score-pill opponent">
+          <span>Player 2</span>
+          <strong id="p2ScoreLabel">0</strong>
+        </div>
+      </div>
+
+      <!-- HANDOFF OVERLAY -->
+      <div id="localHandoffCard" class="card center-card">
+        <h2 id="handoffTitle">Player 1's Turn to Draw</h2>
+        <p id="handoffDesc" class="muted">Pass the device to Player 1. Don't let Player 2 peek!</p>
+        <button id="handoffReadyBtn" class="btn btn-primary" type="button">I'm Ready — Show Secret Word</button>
+      </div>
+
+      <!-- LOCAL DRAW PHASE -->
+      <div id="localDrawArea" class="canvas-panel single hidden">
+        <div class="panel-header">
+          <div class="secret-banner">
+            Draw this word: <strong id="localSecretWord">---</strong>
+          </div>
+          <div class="btn-row-inline">
+            <button id="clearLocalCanvasBtn" class="btn btn-ghost btn-xs" type="button">Clear</button>
+            <button id="doneDrawingBtn" class="btn btn-accent btn-sm" type="button">Done — Hand Over</button>
+          </div>
+        </div>
+        <div class="canvas-wrap">
+          <canvas id="localCanvas" width="680" height="440"></canvas>
+        </div>
+        <div class="toolbar">
+          <div class="color-swatches" id="localColors"></div>
+          <div class="brush-sizes" id="localBrushSizes">
+            <button class="size-btn active" data-size="4" type="button" title="Small"><span style="width:6px;height:6px"></span></button>
+            <button class="size-btn" data-size="9" type="button" title="Medium"><span style="width:11px;height:11px"></span></button>
+            <button class="size-btn" data-size="18" type="button" title="Large"><span style="width:16px;height:16px"></span></button>
+          </div>
+          <button id="localEraserBtn" class="btn btn-ghost btn-xs" type="button">Eraser</button>
+        </div>
+      </div>
+
+      <!-- LOCAL GUESS PHASE -->
+      <div id="localGuessArea" class="canvas-panel single hidden">
+        <div class="panel-header">
+          <span id="localGuesserTitle">Player 2: Guess the Drawing!</span>
+          <span id="localWordLength" class="hint-chip">_ _ _</span>
+        </div>
+        <div class="canvas-wrap readonly">
+          <canvas id="localPreviewCanvas" width="680" height="440"></canvas>
+        </div>
+        <form id="localGuessForm" class="guess-bar" autocomplete="off">
+          <input id="localGuessInput" type="text" placeholder="Type your guess..." maxlength="32" />
+          <button class="btn btn-primary" type="submit">Guess</button>
+          <button id="localSkipBtn" class="btn btn-ghost" type="button">Give Up</button>
+        </form>
+        <p id="localGuessFeedback" class="feedback-text"></p>
+      </div>
+    </section>
+
+    <!-- ROUND RESULT MODAL -->
+    <div id="resultModal" class="modal hidden" role="dialog" aria-modal="true">
+      <div class="modal-card">
+        <h2 id="modalTitle">Round Over!</h2>
+        <p id="modalBody" class="muted"></p>
+        <div id="modalWords" class="modal-words"></div>
+        <div class="btn-row center">
+          <button id="modalActionBtn" class="btn btn-primary" type="button">Next Round</button>
+        </div>
+      </div>
+    </div>
+  </div>
+</body>
+</html>
